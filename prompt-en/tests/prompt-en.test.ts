@@ -75,6 +75,13 @@ test('short replies, slash commands and messages from elsewhere pass untouched',
   expect(w.sent).toEqual([])
 })
 
+test('a ten-character Chinese question is not treated as a short reply', async ($, on) => {
+  const w = world(on, { 'gpt-6-luna': ok('Should the memories be translated into English as well?') })
+  await $.prompt.submit({ text: '记忆要不要也改成英文', wait: false, origin: TYPED })
+
+  expect(w.entered).toEqual(['Should the memories be translated into English as well?'])
+})
+
 test('a failed primary falls back to DeepSeek with the exact-name key', async ($, on) => {
   const w = world(on, { 'gpt-6-luna': { status: 429, text: '' }, 'deepseek-flash': ok('Rewritten by DeepSeek.') })
   await $.prompt.submit({ text: LONG_ASK, wait: false, origin: TYPED })

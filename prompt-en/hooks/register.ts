@@ -3,8 +3,8 @@ import type { EngineInterface, Register } from 'claude-code'
 type Config = { model: string; fallback: string }
 
 const DEFAULTS: Config = { model: 'gpt-6-luna', fallback: 'deepseek-flash' }
-// 10 个字以内的短回复（「好」「继续」「1」）原样发送
-const SHORT = 10
+// 4 个字以内的短回复（「好」「继续」「好，继续」「1」）原样发送；中文 10 个字已经是完整的问题
+const SHORT = 4
 // 再长多半带着粘贴的日志或代码，改写慢、还可能改坏，原样发送
 const LONG = 3000
 // 自己在终端或 Remote Control 里打的；claude -p、定时任务、别的会话发来的都不改
