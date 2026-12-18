@@ -327,10 +327,11 @@ test('D: the progress line is one row of Texts, not a nested column', async ($, 
   await $.turn.start({ text: '跑测试再构建', turnId: 't1' })
   await $.command.run({ command: 'steps', ...RUN })
   await clock.settle()
-  const tree = (await band.drawn()) as unknown as {
-    children: { props: { flexDirection?: string }; children: { type: string; props: { flexShrink?: number } }[] }[]
-  }
-  const row = tree.children[0]
+  type Node = { type: string; props: { flexDirection?: string; flexShrink?: number }; children: Node[] }
+  // 引擎会在带上套几层 Box，按内容找进度行
+  const find = (n: Node): Node | undefined =>
+    n.children?.some(c => c.type === 'Text') ? n : n.children?.map(find).find(Boolean)
+  const row = find((await band.drawn()) as unknown as Node)
   expect(row?.props.flexDirection).toBe('row')
   // 标签包在不收缩的 Box 里，窄的时候「进度」两个字不会被拆成两行
   expect(row?.children.map(c => c.type)).toEqual(['Box', 'Text', 'Text', 'Text'])
