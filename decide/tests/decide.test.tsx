@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 import type { On, RenderElement } from 'claude-code'
 
 const SURFACES = ['terminal', 'desktop'] as const
@@ -20,7 +20,8 @@ type World = {
   panes: Set<string>
 }
 
-function world(on: On): World {
+// clock: false 时由 mock.clock 接管时钟，测试能拨动定时器
+function world(on: On, { clock = true } = {}): World {
   const w: World = { now: 0, store: new Map(), submitted: [], toasts: [], commands: [], opened: [], panes: new Set() }
   on('ui.panes', () => ({ value: [...w.panes].map(id => ({ id, title: id, isShown: true, isFocused: true, isPlaced: true })) }))
   on('ui.open', ($, e) => {
@@ -33,7 +34,7 @@ function world(on: On): World {
     return { value: undefined }
   })
   on('session.id', () => ({ value: 's1' }))
-  on('clock.now', () => ({ value: w.now }))
+  if (clock) on('clock.now', () => ({ value: w.now }))
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('store.get', ($, e) => ({ value: w.store.get(e.key) }))
   on('store.set', ($, e) => {
@@ -190,3 +191,117 @@ for (const surface of SURFACES) {
     expect(await ui.find({ text: /要不要改名/ })).toBeUndefined()
   })
 }
+
+test('答复太长、输入框没有焦点时，在输入框下面整段折行显示；焦点回到输入框时不再显示这一段', async ($, on) => {
+  world(on)
+  mock.env(on, { HOME: '/home/u' })
+  on('ui.focus', { plugin: '*' }, () => ({}))
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, add: ADD } as never)
+  await $.command.run(RUN)
+  const props = { ...(PANE as object), bodyColumns: 40 } as never
+  const ui = await $.ui.mount({ plugin: 'decide', surface: 'terminal', component: 'Pane', requestId: 'decide', props })
+  const long = '先用子域名 app.dotra.ai，等备案下来再切到国内的主域名，期间两个都解析到同一台服务器'
+
+  await ui.input({ key: 'note-D1', text: '先不做', kind: 'change' })
+  expect(await ui.find({ type: 'Text', text: '先不做' })).toBeUndefined()
+
+  await ui.input({ key: 'note-D1', text: long, kind: 'change' })
+  expect(await ui.find({ type: 'Text', text: long })).toBeDefined()
+
+  await $.ui.focus({ component: 'Pane', requestId: 'decide', plugin: 'decide', element: 'note-D1', origin: { kind: 'person' } })
+  expect(await ui.find({ type: 'Text', text: long })).toBeUndefined()
+})
+
+const ANSWERS = '/home/u/.workbench/decide/answers/s1.json'
+
+// 内存里的文件：fs.exists、fs.read 读它，rm -f 删它
+function files(on: On): Map<string, string> {
+  const f = new Map<string, string>()
+  on('fs.exists', ($, e) => ({ value: f.has(e.path) }))
+  on('fs.read', ($, e) => {
+    const body = f.get(e.path)
+    if (body === undefined) throw new Error(`ENOENT: ${e.path}`)
+    return { value: body }
+  })
+  on('process.run', ($, e) => {
+    if (e.argv[0] === '/bin/rm' && e.argv[1] === '-f' && e.argv[2] !== undefined) f.delete(e.argv[2])
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  return f
+}
+
+test('Workbench 写来的答复：2 秒内取走，按面板同样的格式以用户的身份提交，答过的移出，文件删掉', async ($, on) => {
+  const w = world(on, { clock: false })
+  const clock = mock.clock(on)
+  mock.env(on, { HOME: '/home/u' })
+  const disk = files(on)
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, add: [...ADD, { question: '第三个问题' }] } as never)
+  expect(w.store.get('session:s1')).toMatchObject({ inbox: 1 })
+
+  disk.set(
+    ANSWERS,
+    JSON.stringify({
+      answers: [
+        { id: 'D1', choice: '保持原名', note: '' },
+        { id: 'D2', choice: '', note: '先不做，下次再说' },
+        // 已经不在列表里的项跳过
+        { id: 'D9', choice: '', note: '这项早就撤了' },
+      ],
+    }),
+  )
+  await clock.advance(1999)
+  expect(w.submitted).toEqual([])
+
+  await clock.advance(1)
+  expect(w.submitted).toEqual([
+    {
+      text: '我在待定面板里对下面几项的答复（这几项已从面板移除，不用再 resolve）：\n1. D1 要不要改名 /prod-tune？ → 保持原名\n2. D2 生产容器里能不能跑本地代码？ → 先不做，下次再说',
+      asUser: true,
+    },
+  ])
+  expect((w.store.get('session:s1') as { items: { id: string }[] }).items.map(i => i.id)).toEqual(['D3'])
+  expect(disk.has(ANSWERS)).toBe(false)
+  expect(w.toasts).toContain('在 Workbench 里答的 2 项已提交，Claude 空闲后收到')
+})
+
+test('Workbench 的答复里选项不在这一项的选项里、补充只有空白，都不算答了：不提交，文件照样删掉；读不了的文件也删掉', async ($, on) => {
+  const w = world(on, { clock: false })
+  const clock = mock.clock(on)
+  mock.env(on, { HOME: '/home/u' })
+  const disk = files(on)
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, add: ADD } as never)
+
+  disk.set(ANSWERS, JSON.stringify({ answers: [{ id: 'D1', choice: '改为 /zap', note: '  ' }] }))
+  await clock.advance(2000)
+  expect(w.submitted).toEqual([])
+  expect(disk.has(ANSWERS)).toBe(false)
+
+  disk.set(ANSWERS, '{没写完')
+  await clock.advance(2000)
+  expect(w.submitted).toEqual([])
+  expect(disk.has(ANSWERS)).toBe(false)
+  expect((w.store.get('session:s1') as { items: unknown[] }).items).toHaveLength(2)
+})
+
+test('旧版存的待定项在会话开始时补上 inbox 标记；非交互会话不取答复，也不加标记', async ($, on) => {
+  const w = world(on, { clock: false })
+  const clock = mock.clock(on)
+  mock.env(on, { HOME: '/home/u' })
+  const disk = files(on)
+  const old = { seq: 1, items: [{ id: 'D1', question: '旧问题', options: ['是', '否'], recommended: '', context: '', choice: '', note: '' }] }
+
+  w.store.set('session:s1', old)
+  await $.session.start(START)
+  expect(w.store.get('session:s1')).toEqual({ ...old, inbox: 1 })
+
+  w.store.set('session:s1', old)
+  await $.session.start({ ...START, isInteractive: false })
+  expect(w.store.get('session:s1')).toEqual(old)
+  disk.set(ANSWERS, JSON.stringify({ answers: [{ id: 'D1', choice: '是', note: '' }] }))
+  await clock.advance(6000)
+  expect(w.submitted).toEqual([])
+  expect(disk.has(ANSWERS)).toBe(true)
+})

@@ -1,0 +1,35 @@
+{
+  "name": "mcps",
+  "version": "0.1.0",
+  "description": "预先存好常用 MCP 服务器和密钥，/mcps 面板按目录开关单个服务；密钥存在钥匙串里，关了再开不用重新填",
+  "author": {
+    "name": "Bearisbug"
+  },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "affectui_key": {
+      "type": "string",
+      "title": "affectUI 密钥",
+      "description": "registry.collectui.pro 的 affectUI MCP 密钥，填裸密钥，不带 Bearer",
+      "sensitive": true
+    },
+    "shadcnuikit_key": {
+      "type": "string",
+      "title": "Shadcn UI Kit 密钥",
+      "description": "registry.collectui.pro 的 Shadcn UI Kit MCP 密钥，填裸密钥，不带 Bearer",
+      "sensitive": true
+    }
+  },
+  "mcpServers": {
+    "affectui": {
+      "type": "http",
+      "url": "https://registry.collectui.pro/api/affectui-mcp",
+      "headers": { "Authorization": "Bearer ${user_config.affectui_key}" }
+    },
+    "shadcnuikit": {
+      "type": "http",
+      "url": "https://registry.collectui.pro/api/uikit-mcp",
+      "headers": { "Authorization": "Bearer ${user_config.shadcnuikit_key}" }
+    }
+  }
+}

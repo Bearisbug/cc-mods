@@ -7,6 +7,10 @@ const TOOL = 'mcp__decide__pending'
 const REMIND_MS = 20000
 const PANE = 'decide'
 const ROWS = 16
+// Workbench（本机的网页工作台）把在网页里答的待定项写成 ~/.workbench/decide/answers/<会话 id>.json，
+// 内容是 { answers: [{ id, choice, note }] }；会话每 2 秒看一次，取走后按面板同样的格式提交
+const ANSWERS_DIR = '.workbench/decide/answers'
+const POLL_MS = 2000
 
 const items = atom({ plugin: 'decide', key: 'items' } as const, [] as DecideItem[])
 
@@ -18,10 +22,17 @@ const GUIDE = [
   '用户在对话里直接答了某项，或某项已经不用定了，用同一工具的 resolve 传它的 id。不确定还有哪些待定时，不带参数调用它查看。',
 ].join('')
 
-type Saved = { seq: number; items: DecideItem[] }
+// inbox: 1 表示这个会话会取 Workbench 写来的答复，Workbench 只给带它的会话放提交按钮
+type Saved = { seq: number; items: DecideItem[]; inbox?: 1 }
 let seq = 0
+// 家目录；取答复的定时器开着时才有值
+let home: string | undefined
+let poll: { cancel: () => void } | undefined
+let taking = false
 // 上一次浮出提醒的时刻；同一插件的提醒会叠着显示，上一条还没消失就不再发
 let remindedAt = -Infinity
+// 面板里当前有焦点的元素
+let focused: string | undefined
 
 const isAnswered = (item: DecideItem) => item.choice !== '' || item.note.trim() !== ''
 const storeKey = async ($: EngineInterface) => `session:${await $.session.id()}`
@@ -31,7 +42,7 @@ async function change($: EngineInterface, fn: (list: DecideItem[]) => DecideItem
   await update($, items, () => next)
   const key = await storeKey($)
   if (next.length > 0) {
-    await $.store.set(key, { seq, items: next } satisfies Saved)
+    await $.store.set(key, { seq, items: next, ...(home !== undefined && { inbox: 1 as const }) } satisfies Saved)
   } else {
     await $.store.delete(key)
     await $.ui.close({ id: PANE })
@@ -58,6 +69,42 @@ function answerText(list: DecideItem[]): string {
   return ['我在待定面板里对下面几项的答复（这几项已从面板移除，不用再 resolve）：', ...lines].join('\n')
 }
 
+// 取走 Workbench 写来的答复：选的必须是这一项的选项之一，已经不在列表里的项跳过；取完删掉文件
+async function takeAnswers($: EngineInterface): Promise<void> {
+  if (taking || home === undefined) return
+  taking = true
+  try {
+    const file = `${home}/${ANSWERS_DIR}/${await $.session.id()}.json`
+    if (!(await $.fs.exists(file))) return
+    const given = new Map<string, { choice: string; note: string }>()
+    try {
+      const body = JSON.parse(await $.fs.read(file)) as { answers?: unknown }
+      for (const raw of Array.isArray(body.answers) ? body.answers : []) {
+        const answer = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {}
+        given.set(text(answer.id), { choice: text(answer.choice), note: text(answer.note) })
+      }
+    } catch {
+      // 读不了的文件也删掉，不然每次都读到它
+    }
+    const done = (await read($, items)).flatMap(item => {
+      const answer = given.get(item.id)
+      if (!answer) return []
+      const filled = { ...item, choice: item.options.includes(answer.choice) ? answer.choice : '', note: answer.note }
+      return isAnswered(filled) ? [filled] : []
+    })
+    if (done.length > 0) {
+      const ids = new Set(done.map(i => i.id))
+      await change($, current => current.filter(i => !ids.has(i.id)))
+      $.ui.toast(`在 Workbench 里答的 ${done.length} 项已提交，Claude 空闲后收到`)
+      // 和面板的提交一样不等它：Claude 正在回答时，这条消息排到这一轮结束后
+      void $.prompt.submit({ text: answerText(done), asUser: true })
+    }
+    await $.process.run(['/bin/rm', '-f', file])
+  } finally {
+    taking = false
+  }
+}
+
 // 右上角浮出的提醒：最多显示三行，先写条数和怎么回答，问题放后面
 async function remind($: EngineInterface): Promise<void> {
   const list = await read($, items)
@@ -69,6 +116,25 @@ async function remind($: EngineInterface): Promise<void> {
 }
 
 type Ui = Pick<ElementTable<'terminal'>, 'Box' | 'Text' | 'Button' | 'Input'>
+
+// 终端里一个字符占几格：中日韩文字和全角符号占 2 格
+function cells(s: string): number {
+  let n = 0
+  for (const ch of s) {
+    const c = ch.codePointAt(0) ?? 0
+    const isWide =
+      (c >= 0x1100 && c <= 0x115f) ||
+      (c >= 0x2e80 && c <= 0xa4cf) ||
+      (c >= 0xac00 && c <= 0xd7a3) ||
+      (c >= 0xf900 && c <= 0xfaff) ||
+      (c >= 0xfe30 && c <= 0xfe4f) ||
+      (c >= 0xff00 && c <= 0xff60) ||
+      (c >= 0xffe0 && c <= 0xffe6) ||
+      c >= 0x1f300
+    n += isWide ? 2 : 1
+  }
+  return n
+}
 
 function head({ Box, Text }: Ui, count: number, hint: string) {
   return (
@@ -83,11 +149,16 @@ function head({ Box, Text }: Ui, count: number, hint: string) {
 }
 
 // 面板里的整个列表
-function sheet($: EngineInterface, ui: Ui, list: DecideItem[], hint: string) {
+function sheet($: EngineInterface, ui: Ui, list: DecideItem[], hint: string, columns: number, isFocused: boolean) {
   const { Box, Text, Button, Input } = ui
   const answered = list.filter(isAnswered)
   const edit = (id: string, patch: Partial<DecideItem>) =>
     change($, current => current.map(i => (i.id === id ? { ...i, ...patch } : i)))
+  const label = (item: DecideItem) => (item.options.length > 0 ? '补充' : '答复')
+  // 输入框有焦点时自己折行；没焦点时只画一行，放不下的画成省略号，这时在下面整段折行显示
+  // 2 是左缩进，2 是标签后的「: 」
+  const overflows = (item: DecideItem) => cells(item.note) > columns - 2 - cells(label(item)) - 2
+  const editing = (item: DecideItem) => isFocused && focused === `note-${item.id}`
   // 选项按顺序配数字 1–9，0 是提交
   let digit = 0
   const hotkey = () => (++digit <= 9 ? String(digit) : undefined)
@@ -95,40 +166,52 @@ function sheet($: EngineInterface, ui: Ui, list: DecideItem[], hint: string) {
     <Box flexDirection="column">
       {head(ui, list.length, hint)}
       {list.map((item, n) => (
-        <Box key={item.id} flexDirection="column" paddingLeft={2}>
-          <Text bold>
-            {item.id} {item.question}
-          </Text>
-          {item.context ? <Text dimColor>{item.context}</Text> : null}
-          {item.recommended ? <Text color="success">推荐：{item.recommended}</Text> : null}
-          {item.options.length > 0 ? (
-            <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
-              {item.options.map((o, k) => (
-                <Button
-                  key={`choice-${item.id}-${k}`}
-                  label={`${item.choice === o ? '●' : '○'} ${o}`}
-                  hotkey={hotkey()}
-                  plain
-                  autoFocus={n === 0 && k === 0 ? true : undefined}
-                  onPress={() => void edit(item.id, { choice: item.choice === o ? '' : o })}
-                />
-              ))}
+        <Box key={item.id} flexDirection="column">
+          <Box flexDirection="column" paddingLeft={2}>
+            <Box flexDirection="row" gap={2}>
+              <Box flexShrink={1}>
+                <Text bold>
+                  {item.id} {item.question}
+                </Text>
+              </Box>
+              <Box flexShrink={0}>
+                <Button key={`drop-${item.id}`} label="移除" plain dimColor onPress={() => void change($, c => c.filter(i => i.id !== item.id))} />
+              </Box>
+            </Box>
+            {item.context ? <Text dimColor>{item.context}</Text> : null}
+            {item.recommended ? <Text color="success">推荐：{item.recommended}</Text> : null}
+            {item.options.length > 0 ? (
+              <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+                {item.options.map((o, k) => (
+                  <Button
+                    key={`choice-${item.id}-${k}`}
+                    label={`${item.choice === o ? '●' : '○'} ${o}`}
+                    hotkey={hotkey()}
+                    plain
+                    autoFocus={n === 0 && k === 0 ? true : undefined}
+                    onPress={() => void edit(item.id, { choice: item.choice === o ? '' : o })}
+                  />
+                ))}
+              </Box>
+            ) : null}
+          </Box>
+          {/* 输入框不能放进有缩进或有兄弟元素的行：引擎按整行宽度排字，挤窄后有焦点时也不折行，只截断；缩进写进标签 */}
+          <Input
+            key={`note-${item.id}`}
+            label={`  ${label(item)}`}
+            placeholder={item.options.length > 0 ? '可空' : '写你的答复'}
+            value={item.note}
+            submitLabel="记下"
+            autoFocus={n === 0 && item.options.length === 0 ? true : undefined}
+            onInput={value => void edit(item.id, { note: value })}
+            // Enter 会清空输入框，引擎只在画出的值变了时才把值填回去：先置空再写回
+            onSubmit={value => void edit(item.id, { note: '' }).then(() => edit(item.id, { note: value }))}
+          />
+          {overflows(item) && !editing(item) ? (
+            <Box paddingLeft={2 + cells(label(item)) + 2}>
+              <Text dimColor>{item.note}</Text>
             </Box>
           ) : null}
-          <Box flexDirection="row" gap={2}>
-            <Input
-              key={`note-${item.id}`}
-              label={item.options.length > 0 ? '补充' : '答复'}
-              placeholder={item.options.length > 0 ? '可空' : '写你的答复'}
-              value={item.note}
-              submitLabel="记下"
-              autoFocus={n === 0 && item.options.length === 0 ? true : undefined}
-              onInput={value => void edit(item.id, { note: value })}
-              // Enter 会清空输入框，引擎只在画出的值变了时才把值填回去：先置空再写回
-              onSubmit={value => void edit(item.id, { note: '' }).then(() => edit(item.id, { note: value }))}
-            />
-            <Button key={`drop-${item.id}`} label="移除" plain dimColor onPress={() => void change($, c => c.filter(i => i.id !== item.id))} />
-          </Box>
         </Box>
       ))}
       <Box paddingLeft={2}>
@@ -188,6 +271,13 @@ export const register: Register = on => {
     seq = saved?.seq ?? 0
     await update($, items, () => saved?.items ?? [])
 
+    // 取 Workbench 答复的定时器只在交互会话里开：-p 跑完就退出，等不到答复
+    poll?.cancel()
+    home = e.isInteractive ? await $.env.get('HOME') : undefined
+    poll = home === undefined ? undefined : $.clock.every(POLL_MS, () => void takeAnswers($))
+    // 存盘记下 inbox 标记，Workbench 才给这个会话放提交按钮
+    if (home !== undefined && (saved?.items.length ?? 0) > 0) await change($, list => list)
+
     return next(e)
   })
 
@@ -238,6 +328,13 @@ export const register: Register = on => {
   })
 
   // 面板关掉后，输入框上方那一行重新画出来
+  on('ui.focus', { requestId: PANE }, async ($, e, next) => {
+    const moved = await next(e)
+    focused = e.element
+    $.ui.invalidate('ui.render')
+    return moved
+  })
+
   on('ui.close', async ($, e, next) => {
     const closed = await next(e)
     if (e.id === PANE) $.ui.invalidate('ui.render')
@@ -274,6 +371,6 @@ export const register: Register = on => {
       return <Text>在对话里直接回答待定事项</Text>
     }
 
-    return sheet($, $.ui.resolve(e), await read($, items), '数字键选 · ↑↓ 移动 · Esc 关闭')
+    return sheet($, $.ui.resolve(e), await read($, items), '数字键选 · ↑↓ 移动 · Esc 关闭', e.props.bodyColumns, e.props.isFocused)
   })
 }

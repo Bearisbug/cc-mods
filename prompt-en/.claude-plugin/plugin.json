@@ -1,0 +1,8 @@
+{
+  "name": "prompt-en",
+  "version": "0.1.0",
+  "description": "发送前把你打的消息扩写、澄清并译成英文再交给 Claude：默认 gpt-6-luna，失败用 deepseek-flash 兜底；/en 开关本窗口、换模型",
+  "author": {
+    "name": "Bearisbug"
+  }
+}
